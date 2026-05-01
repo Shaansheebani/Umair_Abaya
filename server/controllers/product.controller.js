@@ -1,0 +1,540 @@
+const mongoose = require("mongoose");
+const Product = require("../models/product.model");
+const imagekit = require("../config/imageKit");
+const { generateBarcode } = require("../config/bwip-js.config");
+const parseProductData = require("./parseProductData");
+const Subcategory = require("../models/subcategory.model")
+
+
+// Get all products
+const getAllProducts = async (req, res) => {
+  const { search, category } = req.query;
+  try {
+    const query = {};
+    if (search) {
+      query.name = { $regex: search, $options: "i" }; // Case-insensitive search
+    }
+    if (category) {
+      query.category = category;
+    }
+    const products = await Product.find(query)
+      .populate("category subCategory")
+      .sort({ createdAt: -1 });
+    res.status(200).json(products);
+  } catch (error) {
+    res.status(500).json({ message: "Error fetching products", error });
+  }
+};
+
+// products by subcategory
+const getProductsBySubCategory = async (req, res) => {
+  try {
+    const { subCategory } = req.query;
+
+    if (!subCategory) {
+      return res.status(400).json({
+        success: false,
+        message: "subCategory is required",
+      });
+    }
+
+    let subCategoryIds = [];
+
+    if (mongoose.Types.ObjectId.isValid(subCategory)) {
+      subCategoryIds = [subCategory];
+    } else {
+      const foundSubs = await Subcategory.find({
+        name: { $regex: `^${subCategory}$`, $options: "i" },
+      });
+
+      if (!foundSubs.length) {
+        return res.status(200).json({
+          success: true,
+          count: 0,
+          data: [],
+        });
+      }
+
+      subCategoryIds = foundSubs.map((s) => s._id);
+    }
+
+    const products = await Product.find({
+      subCategory: { $in: subCategoryIds },
+    })
+      .populate("category", "name")
+      .populate("subCategory", "name")
+      .sort({ createdAt: -1 });
+
+    res.status(200).json({
+      success: true,
+      count: products.length,
+      data: products,
+    });
+  } catch (error) {
+    console.error("getProductsBySubCategory error:", error);
+    res.status(500).json({
+      success: false,
+      message: "Error fetching products by subcategory",
+    });
+  }
+};
+
+
+
+// controllers/productController.js
+const searchProducts = async (req, res) => {
+  try {
+    const { query } = req.query;
+    console.log(query);
+
+    if (!query || typeof query !== "string") {
+      return res.status(400).json({ message: "Invalid search query" });
+    }
+
+    const products = await Product.find({
+      $or: [{ name: { $regex: query, $options: "i" } }],
+    });
+
+    res.status(200).json(products);
+  } catch (error) {
+    console.error("Search error:", error);
+    res.status(500).json({ message: "Server error" });
+  }
+};
+
+const getAllProductshome = async (req, res) => {
+  const { search, category } = req.query;
+
+  try {
+    // Base query - only products with homeVisibility: true
+    const query = { homeVisibility: true };
+
+    // Add search condition if provided
+    if (search) {
+      query.name = { $regex: search, $options: "i" };
+    }
+
+    // Add category filter if provided
+    if (category) {
+      query.category = category;
+    }
+
+    // Execute query with population
+    const products = await Product.find(query)
+      .sort({ createdAt: -1 })
+      .populate("category subCategory")
+      .exec(); // Using .exec() for better promise handling
+
+    res.status(200).json({
+      success: true,
+      count: products.length,
+      data: products,
+    });
+  } catch (error) {
+    console.error("Error fetching home products:", error);
+    res.status(500).json({
+      success: false,
+      message: "Server error while fetching products",
+      error: process.env.NODE_ENV === "development" ? error : undefined,
+    });
+  }
+};
+// Get a single product by ID
+const getProductById = async (req, res) => {
+  try {
+    const product = await Product.findById(req.params.id);
+    if (!product) {
+      return res.status(404).json({ message: "Product not found" });
+    }
+    res.status(200).json(product);
+  } catch (error) {
+    console.error("Error fetching product:", error);
+    res.status(500).json({ message: error.message });
+  }
+};
+
+// Create a product
+const createProduct = async (req, res) => {
+  try {
+    const {
+      name,
+      price,
+      description,
+      color,
+      fabric,
+      size,
+      category,
+      subCategory,
+      stock,
+      youtubeUrl,
+      mrp,
+
+      column,
+      rack,
+      // make sure this is included
+    } = req.body;
+
+    // Parse JSON string if size is sent as stringified array
+    const parsedSize = typeof size === "string" ? JSON.parse(size) : size;
+
+    // Handle image uploads
+    const uploadedImages = [];
+    const files = Array.isArray(req.files?.images)
+      ? req.files.images
+      : [req.files?.images].filter(Boolean);
+
+    for (let file of files) {
+      const buffer = file.data;
+      const uploadResponse = await imagekit.upload({
+        file: buffer,
+        fileName: file.name,
+      });
+      uploadedImages.push(uploadResponse.url);
+    }
+
+    // Generate numeric barcode (12 digits for EAN-13)
+    const barcodeNumber = Date.now().toString().slice(-12).padStart(12, "0");
+    const barcodeImage = await generateBarcode(barcodeNumber);
+
+
+    // Create product with youtubeUrl
+    const newProduct = new Product({
+      name,
+      price,
+      description,
+      color,
+      fabric,
+      size: parsedSize,
+      category,
+      subCategory,
+      images: uploadedImages,
+      stock,
+      youtubeUrl,
+      barcodeNumber,
+      barcode: barcodeImage,
+      mrp,
+
+      column,
+      rack,
+    });
+
+    await newProduct.save();
+
+    console.log("Product created:", newProduct);
+    res.status(201).json(newProduct);
+  } catch (error) {
+    console.error("Error creating product:", error);
+    res.status(500).json({ error: error.message });
+  }
+};
+
+const purchaseProduct = async (req, res) => {
+  try {
+    const { id, quantity } = req.query;
+
+    const product = await Product.findById(id);
+    if (!product) {
+      return res.status(404).json({ message: "Product not found" });
+    }
+
+    if (product.stock < quantity) {
+      return res.status(400).json({ message: "Insufficient stock" });
+    }
+
+    product.stock -= quantity;
+    await product.save();
+
+    console.log("Product purchased:", product);
+    res.status(200).json(product);
+  } catch (error) {
+    console.error("Error purchasing product:", error);
+    res.status(500).json({ message: error.message });
+  }
+};
+
+const getproducthome = async (req, res) => {
+  const { homeVisibility } = req.body;
+
+  // Create a new variable to toggle
+  const newHomeVisibility = homeVisibility;
+
+  try {
+    const updatedProduct = await Product.findByIdAndUpdate(
+      req.params.id,
+      { homeVisibility: homeVisibility },
+      { new: true }
+    );
+    res.json(updatedProduct);
+  } catch (error) {
+    res.status(500).json({ message: "Error updating home visibility" });
+  }
+};
+
+
+// ===================================arrival===========
+
+const getproductvisible = async (req, res) => {
+  const { arrivalVisibility } = req.body;
+
+  // Create a new variable to toggle
+  const newArrivalVisibility = arrivalVisibility;
+
+  try {
+    const updatedProduct = await Product.findByIdAndUpdate(
+      req.params.id,
+      { arrivalVisibility: arrivalVisibility },
+      { new: true }
+    );
+    res.json(updatedProduct);
+  } catch (error) {
+    res.status(500).json({ message: "Error updating home visibility" });
+  }
+};
+
+// Delete a product
+const deleteProduct = async (req, res) => {
+  try {
+    const deletedProduct = await Product.findByIdAndDelete(req.params.id);
+    if (!deletedProduct) {
+      return res.status(404).json({ message: "Product not found" });
+    }
+    const products = await Product.find();
+    console.log("Product deleted:", deletedProduct);
+    res
+      .status(200)
+      .json({ message: "Product deleted successfully", data: products });
+  } catch (error) {
+    console.error("Error deleting product:", error);
+    res.status(500).json({ message: error.message });
+  }
+};
+
+const getCoursesByCategory = async (req, res) => {
+  try {
+    const courses = await Product.find({ category: req.params.id });
+    res.json(courses);
+  } catch (err) {
+    res.status(500).json({ message: err.message });
+  }
+};
+
+// update
+const NewUpdateProduct = async (req, res) => {
+  console.log(req.body, "product update");
+
+  try {
+    const {
+      name,
+      price,
+      mrp,
+      description,
+      color,
+      fabric,
+      size,
+      stock,
+      homeVisibility,
+      category,
+      subCategory,
+      existingImages,
+      images,
+      barcodeNumber,
+      rack,
+      youtubeUrl,
+    } = parseProductData(req.body);
+
+    // ✅ Check for unique barcode
+    if (barcodeNumber) {
+      const existingProduct = await Product.findOne({
+        barcodeNumber,
+        _id: { $ne: req.params.id },
+      });
+
+      if (existingProduct) {
+        return res
+          .status(400)
+          .json({ message: "Barcode number already in use" });
+      }
+    }
+
+    // ✅ Update the product
+    const updatedProduct = await Product.findByIdAndUpdate(
+      req.params.id,
+      {
+        name,
+        price,
+        mrp,
+        description,
+        color,
+        fabric,
+        size,
+        stock,
+        homeVisibility,
+        category,
+        subCategory,
+        images: existingImages || images,
+        barcodeNumber,
+        rack,
+        youtubeUrl,
+      },
+      { new: true }
+    );
+
+    if (!updatedProduct) {
+      return res.status(404).json({ message: "Product not found" });
+    }
+
+    // ✅ Regenerate barcode image if barcodeNumber changed
+    if (barcodeNumber && barcodeNumber !== updatedProduct.barcodeNumber) {
+      const barcodeImage = await generateBarcode(barcodeNumber);
+      updatedProduct.barcode = barcodeImage;
+      await updatedProduct.save();
+    }
+
+    console.log("Product updated:", updatedProduct);
+    res.status(200).json(updatedProduct);
+  } catch (error) {
+    console.error("Error updating product:", error);
+    res.status(500).json({ message: error.message });
+  }
+};
+
+const updateProduct = async (req, res) => {
+  console.log("BODY:", req.body);
+  console.log("FILES:", req.files);
+
+  try {
+    const {
+      name,
+      price,
+      description,
+      color,
+      fabric,
+      size,
+      category,
+      subCategory,
+      stock,
+      barcodeNumber,
+      rack,
+      youtubeUrl,
+    } = req.body;
+
+    const parsedSize = size
+      ? typeof size === "string"
+        ? JSON.parse(size)
+        : size
+      : undefined;
+
+    const keptOldImages = req.body.existingImages
+      ? JSON.parse(req.body.existingImages)
+      : [];
+
+    let newImageURLs = [];
+
+    if (req.files && req.files.images) {
+      const filesArray = Array.isArray(req.files.images)
+        ? req.files.images
+        : [req.files.images];
+
+      for (const file of filesArray) {
+        const uploaded = await imagekit.upload({
+          file: file.data, // buffer
+          fileName: file.name,
+          folder: "products",
+        });
+        newImageURLs.push(uploaded.url);
+      }
+    }
+
+    const mergedImages = [...keptOldImages, ...newImageURLs];
+
+    if (barcodeNumber) {
+      const existingProduct = await Product.findOne({
+        barcodeNumber,
+        _id: { $ne: req.params.id },
+      });
+      if (existingProduct) {
+        return res
+          .status(400)
+          .json({ message: "Barcode number already in use" });
+      }
+    }
+
+    const updatedProduct = await Product.findByIdAndUpdate(
+      req.params.id,
+      {
+        name,
+        price,
+        description,
+        color,
+        fabric,
+        size: parsedSize,
+        category,
+        subCategory,
+        stock,
+        barcodeNumber,
+        rack,
+        youtubeUrl,
+        images: mergedImages,
+      },
+      { new: true }
+    ).populate("category subCategory");
+
+    if (!updatedProduct) {
+      return res.status(404).json({ message: "Product not found" });
+    }
+
+    res.status(200).json(updatedProduct);
+  } catch (error) {
+    console.error(error);
+    res.status(500).json({ message: error.message });
+  }
+};
+
+// ! remove image
+const removeImageFromProduct = async (req, res) => {
+  try {
+    const { productId } = req.params;
+    const { imageUrl } = req.body;
+
+    if (!imageUrl) {
+      return res.status(400).json({ message: "Image URL is required" });
+    }
+
+    // Find the product
+    const product = await Product.findById(productId);
+    if (!product) {
+      return res.status(404).json({ message: "Product not found" });
+    }
+
+    // Filter out the image URL
+    product.images = product.images.filter((url) => url !== imageUrl);
+
+    // Save updated product
+    await product.save();
+
+    res.status(200).json({
+      message: "Image removed successfully",
+      product,
+    });
+  } catch (error) {
+    console.error("Error removing image:", error);
+    res.status(500).json({ message: "Internal server error" });
+  }
+};
+
+module.exports = {
+  getAllProducts,
+  getProductById,
+  createProduct,
+  updateProduct,
+  deleteProduct,
+  purchaseProduct,
+  searchProducts,
+  getCoursesByCategory,
+  getAllProductshome,
+  getproducthome,
+  getproductvisible,
+  NewUpdateProduct,
+  removeImageFromProduct,
+  getProductsBySubCategory,
+};
