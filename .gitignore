@@ -1,4 +1,6 @@
-.env
+server/.env
+frontend/.env
+admin_panel/.env
 # Logs
 logs
 *.log
